@@ -546,6 +546,9 @@ func (c *console) run(ctx context.Context) int {
 	}
 	if c.routing != nil {
 		if err := c.activatePolicy(ctx); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return 0
+			}
 			log.Printf("routing: %v", err)
 			return 1
 		}

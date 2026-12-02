@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -77,7 +78,14 @@ func policyBatchCommand(batch policyRouteBatch, add bool, cmds netCmds) []string
 	return []string{"/bin/sh", "-c", script.String()}
 }
 
-func runPolicyBatch(batch policyRouteBatch, add bool, cmds netCmds, run func([]string) error) error {
+type policyRouteSocket interface {
+	runPolicyRoutes(context.Context, policyRouteBatch, bool) error
+}
+
+func runPolicyBatch(ctx context.Context, batch policyRouteBatch, add bool, cmds netCmds, run func([]string) error) error {
+	if len(batch.Prefixes) == 0 {
+		return nil
+	}
 	if batch.Tunnel == "" || len(batch.Tunnel) > 256 {
 		return fmt.Errorf("invalid routing tunnel")
 	}
@@ -87,10 +95,16 @@ func runPolicyBatch(batch policyRouteBatch, add bool, cmds netCmds, run func([]s
 			return fmt.Errorf("invalid IPv4 route prefix")
 		}
 	}
+	if native, ok := cmds.(policyRouteSocket); ok {
+		return native.runPolicyRoutes(ctx, batch, add)
+	}
 	// Keep command lines bounded on Windows and Unix. One process handles a
 	// chunk so large GeoIP selections do not start a shell for each prefix.
 	var first error
 	for start := 0; start < len(batch.Prefixes); start += 64 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		part := policyRouteBatch{Tunnel: batch.Tunnel, Prefixes: batch.Prefixes[start:min(start+64, len(batch.Prefixes))]}
 		if err := run(policyBatchCommand(part, add, cmds)); err != nil {
 			if add {

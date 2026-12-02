@@ -14,6 +14,7 @@ package main
 // use the working directory unless -state-file selects an explicit path.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -161,7 +162,7 @@ func alreadyGone(err error) bool {
 // runUndo carries one step out; run executes a command.
 func runUndo(s undoStep, run func(argv []string) error) error {
 	if s.PolicyRoutes != nil {
-		return runPolicyBatch(*s.PolicyRoutes, false, hostCmds, run)
+		return runPolicyBatch(context.Background(), *s.PolicyRoutes, false, hostCmds, run)
 	}
 	if s.File != "" {
 		perm := os.FileMode(s.Perm)

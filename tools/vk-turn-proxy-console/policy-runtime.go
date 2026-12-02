@@ -132,6 +132,7 @@ func (c *console) installPolicyRoutes(ctx context.Context, prefixes []netip.Pref
 	policy.mu.Lock()
 	defer policy.mu.Unlock()
 	batch := policyRouteBatch{Tunnel: c.tun, Prefixes: make([]string, 0, len(prefixes))}
+	var staticHosts []netip.Addr
 	for _, prefix := range prefixes {
 		if prefix.Bits() == 32 {
 			c.pin.mu.Lock()
@@ -140,26 +141,69 @@ func (c *console) installPolicyRoutes(ctx context.Context, prefixes []netip.Pref
 			if protected {
 				continue
 			}
-			policy.staticHosts[prefix.Addr()] = true
+			staticHosts = append(staticHosts, prefix.Addr())
 		}
 		batch.Prefixes = append(batch.Prefixes, prefix.String())
 	}
-	if len(batch.Prefixes) > 0 {
-		if err := c.j.add(undoStep{Key: "route policy", PolicyRoutes: &batch}); err != nil {
-			return err
-		}
-		run := func(argv []string) error {
-			if err := ctx.Err(); err != nil {
+	if len(batch.Prefixes) == 0 {
+		return nil
+	}
+	var initial, temporary policyRouteBatch
+	remaining := batch
+	if _, native := hostCmds.(policyRouteSocket); native && policy.policy.Mode == "exclude" {
+		initial, temporary, remaining = stagePolicyRoutes(batch, policy.policy.LocalDirect)
+		if len(temporary.Prefixes) > 0 {
+			if err := c.j.add(undoStep{Key: "route policy startup", PolicyRoutes: &temporary}); err != nil {
 				return err
 			}
-			_, err := runCmd(argv)
-			return err
 		}
-		if err := runPolicyBatch(batch, true, hostCmds, run); err != nil {
+	}
+	if err := c.j.add(undoStep{Key: "route policy", PolicyRoutes: &batch}); err != nil {
+		return err
+	}
+	run := quiet(runCmd)
+	for _, phase := range []policyRouteBatch{initial, remaining} {
+		if err := runPolicyBatch(ctx, phase, true, hostCmds, run); err != nil {
 			return fmt.Errorf("applying IPv4 route plan: %w", err)
 		}
 	}
+	if len(temporary.Prefixes) > 0 {
+		if err := runPolicyBatch(ctx, temporary, false, hostCmds, run); err != nil {
+			return fmt.Errorf("removing temporary IPv4 routes: %w", err)
+		}
+		if err := c.j.done("route policy startup"); err != nil {
+			return err
+		}
+	}
+	for _, addr := range staticHosts {
+		policy.staticHosts[addr] = true
+	}
 	return nil
+}
+
+// Cover the tunnel's IPv4 destinations before installing the detailed plan.
+// Keep local exceptions direct and retain any routes shared with the final plan.
+func stagePolicyRoutes(batch policyRouteBatch, localDirect bool) (initial, temporary, remaining policyRouteBatch) {
+	coverage, _ := routingpolicy.TunnelPrefixes(routingpolicy.Policy{Mode: "exclude", LocalDirect: localDirect})
+	initial.Tunnel, temporary.Tunnel, remaining.Tunnel = batch.Tunnel, batch.Tunnel, batch.Tunnel
+	permanent := make(map[string]bool, len(batch.Prefixes))
+	for _, prefix := range batch.Prefixes {
+		permanent[prefix] = true
+	}
+	for _, prefix := range coverage {
+		key := prefix.String()
+		initial.Prefixes = append(initial.Prefixes, key)
+		if !permanent[key] {
+			temporary.Prefixes = append(temporary.Prefixes, key)
+		}
+		delete(permanent, key)
+	}
+	for _, prefix := range batch.Prefixes {
+		if permanent[prefix] {
+			remaining.Prefixes = append(remaining.Prefixes, prefix)
+		}
+	}
+	return initial, temporary, remaining
 }
 
 func (p *policyRuntime) close() {

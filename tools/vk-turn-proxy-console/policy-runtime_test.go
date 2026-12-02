@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,14 +93,43 @@ func TestPolicyRouteBatchCommandsAndBoundaries(t *testing.T) {
 		prefixes = append(prefixes, fmt.Sprintf("192.0.2.%d/32", i))
 	}
 	count := 0
-	err := runPolicyBatch(policyRouteBatch{Tunnel: "tun0", Prefixes: prefixes}, true, linuxCmds{}, func([]string) error { count++; return nil })
+	err := runPolicyBatch(context.Background(), policyRouteBatch{Tunnel: "tun0", Prefixes: prefixes}, true, linuxCmds{}, func([]string) error { count++; return nil })
 	if err != nil || count != 3 {
 		t.Fatalf("batching failed: calls=%d err=%v", count, err)
 	}
 	count = 0
-	err = runPolicyBatch(policyRouteBatch{Tunnel: "tun0", Prefixes: prefixes}, true, linuxCmds{}, func([]string) error { count++; return context.Canceled })
+	err = runPolicyBatch(context.Background(), policyRouteBatch{Tunnel: "tun0", Prefixes: prefixes}, true, linuxCmds{}, func([]string) error { count++; return context.Canceled })
 	if !errors.Is(err, context.Canceled) || count != 1 {
 		t.Fatal("cancelled route installation continued")
+	}
+}
+
+func TestStagePolicyRoutesKeepSharedRoutesAndLocalExceptions(t *testing.T) {
+	batch := policyRouteBatch{Tunnel: "utun9", Prefixes: []string{"0.0.0.0/1", "192.0.0.0/2"}}
+	initial, temporary, remaining := stagePolicyRoutes(batch, false)
+	if !slices.Equal(initial.Prefixes, []string{"0.0.0.0/1", "128.0.0.0/1"}) ||
+		!slices.Equal(temporary.Prefixes, []string{"128.0.0.0/1"}) ||
+		!slices.Equal(remaining.Prefixes, []string{"192.0.0.0/2"}) {
+		t.Fatalf("unexpected setup sequence: %+v, %+v, %+v", initial, temporary, remaining)
+	}
+
+	initial, _, _ = stagePolicyRoutes(batch, true)
+	for _, test := range []struct {
+		address string
+		tunnel  bool
+	}{
+		{"1.1.1.1", true},
+		{"203.0.113.1", true},
+		{"192.168.1.1", false},
+		{"10.0.0.1", false},
+	} {
+		addr := netip.MustParseAddr(test.address)
+		tunnel := slices.ContainsFunc(initial.Prefixes, func(prefix string) bool {
+			return netip.MustParsePrefix(prefix).Contains(addr)
+		})
+		if tunnel != test.tunnel {
+			t.Errorf("%s: temporary tunnel routing = %t, want %t", addr, tunnel, test.tunnel)
+		}
 	}
 }
 
